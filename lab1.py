@@ -202,3 +202,7 @@ def show():
 
                 st.session_state["current_page"] = "Lab 2"
                 st.rerun()
+
+
+if __name__ == "__main__":
+    show()

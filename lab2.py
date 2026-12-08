@@ -542,3 +542,7 @@ def show():
             st.session_state["alignment_sequence1"],
             st.session_state["alignment_sequence2"]
         )
+
+
+if __name__ == "__main__":
+    show()
