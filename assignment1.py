@@ -954,6 +954,28 @@ def show() -> None:
             )
             st.dataframe(
                 centralities.sort_values("degree", ascending=False).round(4),
+                column_config={
+                    "degree": st.column_config.NumberColumn(
+                        "Degree",
+                        help="Normalized number of direct interaction partners; higher means more partners.",
+                    ),
+                    "betweenness": st.column_config.NumberColumn(
+                        "Betweenness",
+                        help="How often the protein lies on shortest paths between other proteins.",
+                    ),
+                    "closeness": st.column_config.NumberColumn(
+                        "Closeness",
+                        help="How near the protein is to the rest of the network using inverse-confidence distances.",
+                    ),
+                    "eigenvector": st.column_config.NumberColumn(
+                        "Eigenvector",
+                        help="Higher when connected to other highly connected proteins.",
+                    ),
+                    "pagerank": st.column_config.NumberColumn(
+                        "PageRank",
+                        help="Network importance based on the protein's links and its neighbors' importance.",
+                    ),
+                },
                 use_container_width=True,
                 # The graph sits above the interaction table in the left box;
                 # give this table enough height to reach their combined bottom.
