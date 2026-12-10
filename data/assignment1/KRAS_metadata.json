@@ -1,0 +1,40 @@
+{
+  "retrieved_on": "2026-12-10",
+  "seed": "KRAS",
+  "proteins": [
+    "KRAS",
+    "NRAS",
+    "RAF1",
+    "HRAS",
+    "BRAF",
+    "ARAF",
+    "SHOC2",
+    "MAP2K1",
+    "RALGDS",
+    "PIK3R1",
+    "SRC",
+    "LZTR1",
+    "MAPK1",
+    "CDKN2A",
+    "RGL1",
+    "RASSF5",
+    "PTPN11",
+    "EML4",
+    "KIT",
+    "BCL2L1",
+    "FGFR1"
+  ],
+  "species": [
+    "human",
+    "mouse",
+    "rat",
+    "bovine",
+    "chicken",
+    "african_clawed_frog",
+    "zebrafish",
+    "fruit_fly"
+  ],
+  "string_score_cutoff": 0.7,
+  "uniprot_reviewed_only": true,
+  "interaction_count": 96
+}

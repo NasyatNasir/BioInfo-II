@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import math
+import marshal
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -18,6 +19,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import networkx as nx
+from scipy.stats import spearmanr
 
 
 STRING_API_URL = "https://string-db.org/api/json/interaction_partners"
@@ -689,6 +691,28 @@ def analyze_families(
     return results
 
 
+def _alignment_implementation_hash() -> str:
+    """Fingerprint alignment/scoring bytecode and score settings for cache invalidation."""
+    functions = (
+        _needleman_wunsch,
+        _pairwise_distance,
+        _profile_column_score,
+        _profile_gap_score,
+        _align_profiles,
+        build_msa,
+        sp_score,
+        column_entropy,
+        conservation_score,
+        analyze_families,
+    )
+    digest = hashlib.sha256()
+    for function in functions:
+        digest.update(function.__qualname__.encode("utf-8"))
+        digest.update(marshal.dumps(function.__code__))
+    digest.update(f"{_MATCH_SCORE}|{_MISMATCH_SCORE}|{_GAP_SCORE}".encode("ascii"))
+    return digest.hexdigest()
+
+
 def load_or_compute_family_results(
     families: Mapping[str, Mapping[str, str] | Sequence[str]],
     cache_path: str | Path,
@@ -699,11 +723,15 @@ def load_or_compute_family_results(
     path = Path(cache_path)
     canonical_input = json.dumps(families, sort_keys=True, separators=(",", ":"))
     family_hash = hashlib.sha256(canonical_input.encode("utf-8")).hexdigest()
+    algorithm_hash = _alignment_implementation_hash()
 
     if path.is_file():
         try:
             cached = json.loads(path.read_text(encoding="utf-8"))
-            if cached.get("family_hash") == family_hash:
+            if (
+                cached.get("family_hash") == family_hash
+                and cached.get("algorithm_hash") == algorithm_hash
+            ):
                 return cached["results"]
         except (json.JSONDecodeError, KeyError, TypeError):
             pass
@@ -715,6 +743,7 @@ def load_or_compute_family_results(
             {
                 "computed_on": date.today().isoformat(),
                 "family_hash": family_hash,
+                "algorithm_hash": algorithm_hash,
                 "results": results,
             },
             indent=2,
@@ -771,9 +800,9 @@ def generate_network(dataframe: pd.DataFrame) -> nx.Graph:
 def get_centralities(network_graph: nx.Graph) -> pd.DataFrame:
     """Calculate the five assignment centralities for every graph node.
 
-    Degree and betweenness use the graph topology. Closeness and betweenness
-    use inverse-confidence edge distances, while eigenvector centrality and
-    PageRank use STRING confidence as edge strength. The result has one row
+    Degree uses unweighted graph topology. Betweenness and closeness use
+    inverse-confidence edge distances. Eigenvector centrality and PageRank use
+    STRING confidence as edge strength. The result has one row
     per protein and columns ``degree``, ``betweenness``, ``closeness``,
     ``eigenvector``, and ``pagerank``.
     """
@@ -811,21 +840,26 @@ def get_centralities(network_graph: nx.Graph) -> pd.DataFrame:
 
 def load_assignment_data(
     data_dir: str | Path = ASSIGNMENT_DATA_DIR,
+    seed: str = ASSIGNMENT_SEED,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, str] | list[str]]]:
     """Load the curated Task 1 interaction table and sequence families.
 
-    Expected files are ``PCNA_interactions.csv`` and ``PCNA_families.json``.
+    Expected files are ``{seed}_interactions.csv`` and ``{seed}_families.json``.
     The CSV needs STRING columns ``preferredName_A``, ``preferredName_B``, and
     ``score``. The JSON maps each protein to a mapping of species names to
     sequences, or a list of sequences.
     """
+    seed_gene = seed.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]+", seed_gene):
+        raise ValueError("seed must be a non-empty gene symbol")
+
     directory = Path(data_dir)
-    interactions_path = directory / f"{ASSIGNMENT_SEED}_interactions.csv"
-    families_path = directory / f"{ASSIGNMENT_SEED}_families.json"
+    interactions_path = directory / f"{seed_gene}_interactions.csv"
+    families_path = directory / f"{seed_gene}_families.json"
     missing = [path.name for path in (interactions_path, families_path) if not path.is_file()]
     if missing:
         raise FileNotFoundError(
-            f"Missing curated PCNA data file(s) in {directory}: " + ", ".join(missing)
+            f"Missing curated {seed_gene} data file(s) in {directory}: " + ", ".join(missing)
         )
 
     interactions = pd.read_csv(interactions_path)
@@ -850,14 +884,16 @@ def load_assignment_data(
 
 def _get_or_calculate_family_results(
     families: dict[str, dict[str, str] | list[str]],
+    seed: str = ASSIGNMENT_SEED,
 ) -> dict[str, dict[str, object]]:
     """Calculate family alignments once per Streamlit session."""
-    cache_key = "assignment1_family_results"
+    seed_gene = seed.strip().upper()
+    cache_key = f"assignment1_family_results_{seed_gene}"
     if cache_key not in st.session_state:
         with st.spinner("Building alignments and calculating conservation scores..."):
             st.session_state[cache_key] = load_or_compute_family_results(
                 families,
-                ASSIGNMENT_DATA_DIR / f"{ASSIGNMENT_SEED}_alignment_results.json",
+                ASSIGNMENT_DATA_DIR / f"{seed_gene}_alignment_results.json",
             )
     return st.session_state[cache_key]
 
@@ -865,15 +901,27 @@ def _get_or_calculate_family_results(
 def show() -> None:
     """Render the Assignment 1 conservation and connectivity page."""
     st.header("Assignment 1: Conservation & Connectivity")
-    st.caption("Seed protein: PCNA | STRING human interaction network")
+    st.caption("STRING human interaction network")
     st.write(
         "Explore whether proteins with more interaction partners are also more "
         "conserved across species."
     )
     st.divider()
 
+    seed_input = st.text_input(
+        "Seed protein gene symbol",
+        value=ASSIGNMENT_SEED,
+        help="Enter the seed gene assigned by the last digit of your matric number.",
+        key="assignment1_seed_input",
+    )
+    seed_gene = seed_input.strip().upper()
+    if not seed_gene:
+        st.warning("Enter a seed gene symbol to continue.")
+        return
+    st.caption(f"Current seed: {seed_gene}")
+
     if st.button(
-        "Run Task 1: Retrieve and prepare PCNA data",
+        f"Run Task 1: Retrieve and prepare {seed_gene} data",
         type="primary",
         use_container_width=True,
         key="assignment1_prepare_data",
@@ -882,26 +930,26 @@ def show() -> None:
             with st.spinner(
                 "Retrieving STRING partners, checking UniProt families, and saving data..."
             ):
-                prepare_assignment1_data()
+                prepare_assignment1_data(seed=seed_gene)
         except (requests.RequestException, ValueError, OSError) as error:
             st.error(f"Task 1 data preparation failed: {error}")
             return
-        st.session_state.pop("assignment1_family_results", None)
+        st.session_state.pop(f"assignment1_family_results_{seed_gene}", None)
         st.success("Task 1 data saved. Loading the Assignment 1 analysis...")
         st.rerun()
 
     try:
-        interactions, families = load_assignment_data()
+        interactions, families = load_assignment_data(seed=seed_gene)
         graph = generate_network(interactions)
         graph.add_nodes_from(families)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as error:
         st.info(
-            "The PCNA dataset has not been prepared yet. Click the Task 1 button "
+            f"The {seed_gene} dataset has not been prepared yet. Click the Task 1 button "
             "above to retrieve the STRING and UniProt data and create the required files."
         )
         st.code(
-            "data/assignment1/PCNA_interactions.csv\n"
-            "data/assignment1/PCNA_families.json",
+            f"data/assignment1/{seed_gene}_interactions.csv\n"
+            f"data/assignment1/{seed_gene}_families.json",
             language=None,
         )
         st.caption(str(error))
@@ -911,7 +959,7 @@ def show() -> None:
     with st.container(border=True):
         st.markdown("**PPI network summary**")
         metric1, metric2, metric3 = st.columns(3)
-        metric1.metric("Seed protein", ASSIGNMENT_SEED)
+        metric1.metric("Seed protein", seed_gene)
         metric2.metric("Nodes", graph.number_of_nodes())
         metric3.metric("Edges", graph.number_of_edges())
 
@@ -961,7 +1009,7 @@ def show() -> None:
                     ),
                     "betweenness": st.column_config.NumberColumn(
                         "Betweenness",
-                        help="How often the protein lies on shortest paths between other proteins.",
+                        help="How often the protein lies on shortest paths, weighted by inverse STRING confidence.",
                     ),
                     "closeness": st.column_config.NumberColumn(
                         "Closeness",
@@ -982,15 +1030,33 @@ def show() -> None:
                 height=850,
             )
 
+    top_descriptions = {
+        "degree": "These proteins have the most direct interaction partners in this network.",
+        "betweenness": "These proteins most often bridge shortest routes; stronger-confidence links count as shorter routes.",
+        "closeness": "These proteins have the smallest total inverse-confidence distance to the rest of the network.",
+        "eigenvector": "These proteins are connected to other proteins with high connectivity themselves.",
+        "pagerank": "These proteins receive high scores from their own links and the importance of their neighbors.",
+    }
+    with st.container(border=True):
+        st.subheader("Top proteins by centrality")
+        for measure, explanation in top_descriptions.items():
+            leaders = centralities[measure].sort_values(
+                ascending=False, kind="stable"
+            ).head(3)
+            ranked = ", ".join(
+                f"{protein} ({score:.3f})" for protein, score in leaders.items()
+            )
+            st.markdown(f"**{measure.replace('_', ' ').title()}:** {ranked}. {explanation}")
+
     st.subheader("Conservation")
-    family_results = _get_or_calculate_family_results(families)
+    family_results = _get_or_calculate_family_results(families, seed=seed_gene)
     protein_names = list(family_results)
-    default_index = protein_names.index(ASSIGNMENT_SEED) if ASSIGNMENT_SEED in protein_names else 0
+    default_index = protein_names.index(seed_gene) if seed_gene in protein_names else 0
     selected_protein = st.selectbox(
         "Choose a protein family",
         protein_names,
         index=default_index,
-        key="assignment1_selected_protein",
+        key=f"assignment1_selected_protein_{seed_gene}",
     )
     selected_result = family_results[selected_protein]
     alignment = selected_result["alignment"]
@@ -1000,11 +1066,17 @@ def show() -> None:
     with st.container(border=True):
         st.metric("Family conservation score", f'{selected_result["conservation_score"]:.4f}')
         st.markdown("**Multiple sequence alignment**")
-        st.dataframe(
-            pd.DataFrame({"Species / sequence": aligned_names, "Alignment": aligned_rows}),
-            use_container_width=True,
-            hide_index=True,
-        )
+        alignment_length = len(aligned_rows[0])
+        name_width = max(len(name) for name in aligned_names)
+        block_width = 50
+        msa_blocks = []
+        for start in range(0, alignment_length, block_width):
+            end = min(start + block_width, alignment_length)
+            msa_blocks.append(f"Positions {start + 1}-{end}")
+            for name, row in zip(aligned_names, aligned_rows):
+                msa_blocks.append(f"{name:<{name_width}}  {row[start:end]}")
+            msa_blocks.append("")
+        st.code("\n".join(msa_blocks), language=None)
         column_rows = []
         for position in range(len(aligned_rows[0])):
             column = "".join(row[position] for row in aligned_rows)
@@ -1020,8 +1092,42 @@ def show() -> None:
                 }
             )
         st.markdown("**Per-column conservation**")
+        column_df = pd.DataFrame(column_rows)
+        valid_columns = column_df.dropna(subset=["Conservation"])
+        if not valid_columns.empty:
+            figure, axis = plt.subplots(figsize=(12, 3.5))
+            positions = column_df["Alignment position"]
+            scores = column_df["Conservation"]
+            smooth_scores = scores.rolling(window=10, center=True, min_periods=1).mean()
+            axis.plot(
+                positions,
+                scores,
+                color="#8bb9c7",
+                linewidth=0.8,
+                alpha=0.65,
+                label="Per-column score",
+            )
+            axis.plot(
+                positions,
+                smooth_scores,
+                color="#16697a",
+                linewidth=2,
+                label="10-column rolling mean",
+            )
+            axis.set_xlabel("Alignment position")
+            axis.set_ylabel("Conservation score")
+            axis.set_title("Conservation across the alignment")
+            axis.grid(alpha=0.2)
+            axis.legend(loc="upper right")
+            st.pyplot(figure, use_container_width=True)
+            plt.close(figure)
+        else:
+            st.info("No alignment columns pass the 50% gap rule, so there are no scores to plot.")
         st.dataframe(
-            pd.DataFrame(column_rows), use_container_width=True, hide_index=True
+            column_df,
+            use_container_width=True,
+            hide_index=True,
+            height=400,
         )
 
     st.subheader("Analysis and interpretation")
@@ -1046,8 +1152,19 @@ def show() -> None:
         format_func=lambda name: name.replace("_", " ").title(),
         key="assignment1_selected_centrality",
     )
-    correlations = combined[centrality_names + ["conservation"]].corr(method="spearman")
-    selected_rho = correlations.loc[selected_measure, "conservation"]
+    spearman_rows = []
+    for measure in centrality_names:
+        rho, p_value = spearmanr(
+            combined[measure], combined["conservation"], alternative="two-sided"
+        )
+        spearman_rows.append(
+            {
+                "measure": measure,
+                "Spearman rho": rho,
+                "p-value": p_value,
+            }
+        )
+    spearman_table = pd.DataFrame(spearman_rows).set_index("measure")
 
     with st.container(border=True):
         figure, axis = plt.subplots(figsize=(8, 4.5))
@@ -1062,21 +1179,53 @@ def show() -> None:
         plt.close(figure)
 
         st.markdown("**Spearman correlations with conservation**")
-        correlation_table = correlations.loc[centrality_names, ["conservation"]].rename(
-            columns={"conservation": "Spearman rho"}
-        )
-        st.dataframe(correlation_table.round(4), use_container_width=True)
+        st.dataframe(spearman_table.round(4), use_container_width=True)
 
-        direction = "positive" if selected_rho > 0 else "negative" if selected_rho < 0 else "no"
-        strength = "strong" if abs(selected_rho) >= 0.5 else "weak"
+        degree_rho = spearman_table.loc["degree", "Spearman rho"]
+        degree_p_value = spearman_table.loc["degree", "p-value"]
+        family_size = pd.Series(
+            {protein: len(families[protein]) for protein in combined.index},
+            name="family_size",
+        )
+        family_size_rho, family_size_p_value = spearmanr(
+            family_size, combined["conservation"], alternative="two-sided"
+        )
+        if pd.isna(degree_rho) or pd.isna(degree_p_value):
+            direct_answer = "No reliable association estimate could be calculated for degree."
+        elif degree_p_value >= 0.05 and abs(degree_rho) < 0.2:
+            direct_answer = (
+                f"No clear association (ρ = {degree_rho:.3f}, p = {degree_p_value:.3f}; "
+                "not significant at α = 0.05)."
+            )
+        elif degree_p_value >= 0.05:
+            direction = "positive" if degree_rho > 0 else "negative"
+            direct_answer = (
+                f"Weak {direction} association, not significant "
+                f"(ρ = {degree_rho:.3f}, p = {degree_p_value:.3f}; α = 0.05)."
+            )
+        else:
+            direction = "positive" if degree_rho > 0 else "negative"
+            direct_answer = (
+                f"Statistically significant {direction} association "
+                f"(ρ = {degree_rho:.3f}, p = {degree_p_value:.3f}; α = 0.05)."
+            )
+        if pd.isna(family_size_rho):
+            family_conclusion = "family size could not be compared with conservation"
+        elif abs(family_size_rho) < 0.2:
+            family_conclusion = "the number of reviewed species sequences per family also shows little association with conservation, so this set does not support the claim that smaller sampled families are more conserved"
+        elif family_size_rho < 0:
+            family_conclusion = "families with fewer reviewed species sequences tend to have higher conservation scores"
+        else:
+            family_conclusion = "families with more reviewed species sequences tend to have higher conservation scores"
         interpretation = (
-            f"Among the {len(combined)} proteins in this dataset, conservation and "
-            f"{selected_measure.replace('_', ' ')} show a {strength} {direction} "
-            f"monotonic association (Spearman ρ = {selected_rho:.3f}). This describes "
-            "this selected protein set and does not establish that connectivity causes "
-            "conservation. The pattern may not generalize because STRING functional "
-            "links can reflect indirect or literature-based evidence, and evolutionary "
-            "rates vary with protein function, domain composition, and the species sampled."
+            f"{direct_answer} In this {seed_gene}-centered set of {len(combined)} proteins, "
+            f"{family_conclusion} (Spearman ρ = {family_size_rho:.3f}, "
+            f"p = {family_size_p_value:.3f}). This is a pattern in "
+            "this sample, not evidence that connectivity causes conservation. Two limits "
+            f"on generalizing are: (1) proteins were selected from one seed's high-score "
+            "STRING neighborhood, creating selection bias; (2) STRING links are functional "
+            "associations and can be indirect or literature-supported, while conservation "
+            "also depends on protein function and which species were sampled."
         )
         st.markdown("**Interpretation**")
         st.write(interpretation)

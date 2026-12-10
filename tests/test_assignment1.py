@@ -303,6 +303,20 @@ def test_load_assignment_data_loads_valid_pcna_files(tmp_path):
     assert families == {"PCNA": {"human": "AA", "mouse": "AA"}}
 
 
+def test_load_assignment_data_uses_user_selected_seed(tmp_path):
+    (tmp_path / "SOD1_interactions.csv").write_text(
+        "preferredName_A,preferredName_B,score\nSOD1,GENE1,0.9\n", encoding="utf-8"
+    )
+    (tmp_path / "SOD1_families.json").write_text(
+        '{"SOD1": {"human": "AA", "mouse": "AA"}}', encoding="utf-8"
+    )
+
+    interactions, families = assignment1.load_assignment_data(tmp_path, seed="sod1")
+
+    assert interactions.loc[0, "preferredName_A"] == "SOD1"
+    assert "SOD1" in families
+
+
 def test_retrieve_uniprot_family_rejects_invalid_gene():
     with pytest.raises(ValueError, match="gene symbol"):
         assignment1.retrieve_uniprot_family("  ")
@@ -449,12 +463,26 @@ def test_load_or_compute_family_results_saves_and_reuses_cache(tmp_path, monkeyp
     assert result["PCNA"]["sum_of_pairs_score"] == 4
     assert cache_path.is_file()
 
-    monkeypatch.setattr(
-        assignment1,
-        "analyze_families",
-        lambda *_: pytest.fail("unchanged family data should use saved alignments"),
-    )
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert len(payload["algorithm_hash"]) == 64
+    payload["results"] = {"cached_marker": {"conservation_score": 1.25}}
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
     reused = assignment1.load_or_compute_family_results(families, cache_path)
-    assert reused == result
+    assert reused == payload["results"]
+
+
+def test_alignment_cache_invalidates_when_scoring_settings_change(tmp_path, monkeypatch):
+    families = {"PCNA": {"human": "AA", "mouse": "AA"}}
+    cache_path = tmp_path / "alignment.json"
+    assignment1.load_or_compute_family_results(families, cache_path)
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    payload["results"] = {"stale_marker": {"conservation_score": 0.0}}
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(assignment1, "_GAP_SCORE", -3)
+    recomputed = assignment1.load_or_compute_family_results(families, cache_path)
+
+    assert "PCNA" in recomputed
+    assert "stale_marker" not in recomputed
 
 
