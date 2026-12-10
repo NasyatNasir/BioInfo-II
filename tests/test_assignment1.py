@@ -273,3 +273,188 @@ def test_get_centralities_returns_expected_values_for_triangle():
         value == pytest.approx(1 / math.sqrt(3)) for value in result["eigenvector"]
     )
     assert all(value == pytest.approx(1 / 3) for value in result["pagerank"])
+
+
+def test_load_assignment_data_reports_missing_files(tmp_path):
+    with pytest.raises(FileNotFoundError, match="PCNA_interactions.csv"):
+        assignment1.load_assignment_data(tmp_path)
+
+
+def test_load_assignment_data_rejects_incomplete_interaction_table(tmp_path):
+    (tmp_path / "PCNA_interactions.csv").write_text("gene,score\nA,0.9\n", encoding="utf-8")
+    (tmp_path / "PCNA_families.json").write_text('{"PCNA": {"human": "AA"}}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="interaction CSV is missing"):
+        assignment1.load_assignment_data(tmp_path)
+
+
+def test_load_assignment_data_loads_valid_pcna_files(tmp_path):
+    (tmp_path / "PCNA_interactions.csv").write_text(
+        "preferredName_A,preferredName_B,score\nPCNA,GENE1,0.9\n", encoding="utf-8"
+    )
+    (tmp_path / "PCNA_families.json").write_text(
+        '{"PCNA": {"human": "AA", "mouse": "AA"}}', encoding="utf-8"
+    )
+
+    interactions, families = assignment1.load_assignment_data(tmp_path)
+
+    assert list(interactions.columns) == ["preferredName_A", "preferredName_B", "score"]
+    assert interactions.loc[0, "score"] == pytest.approx(0.9)
+    assert families == {"PCNA": {"human": "AA", "mouse": "AA"}}
+
+
+def test_retrieve_uniprot_family_rejects_invalid_gene():
+    with pytest.raises(ValueError, match="gene symbol"):
+        assignment1.retrieve_uniprot_family("  ")
+
+
+def test_retrieve_uniprot_family_filters_species_and_long_human_sequences(
+    tmp_path, monkeypatch
+):
+    response_tsv = (
+        "Entry\tGene Names (primary)\tGene Names\tOrganism (ID)\tOrganism\tLength\tSequence\n"
+        "P001\tGENE1\tGENE1\t9606\tHomo sapiens\t4\tMSTP\n"
+        "P002\tGENE1\tGENE1\t10090\tMus musculus\t4\tMSTQ\n"
+        "P003\tGENE1\tGENE1\t10116\tRattus norvegicus\t4\tMSTQ\n"
+        "P004\tGENE1\tGENE1\t9999\tOther species\t4\tMSTQ\n"
+        f"P005\tGENE1\tGENE1\t9606\tHomo sapiens\t1001\t{'A' * 1001}\n"
+        "P006\tOTHER\tOTHER GENE1\t9913\tBos taurus\t4\tWXYZ\n"
+    )
+    monkeypatch.setattr(assignment1, "UNIPROT_FIELDS", "test fields")
+
+    class FakeResponse:
+        text = response_tsv
+
+        def raise_for_status(self):
+            pass
+
+    def fake_get(url, params, timeout):
+        assert url == assignment1.UNIPROT_SEARCH_URL
+        assert params["format"] == "tsv"
+        assert "reviewed:true" in params["query"]
+        return FakeResponse()
+
+    monkeypatch.setattr(assignment1.requests, "get", fake_get)
+    family = assignment1.retrieve_uniprot_family("GENE1", cache_dir=tmp_path)
+
+    assert family == {"human": "MSTP", "mouse": "MSTQ", "rat": "MSTQ"}
+    cached = json.loads((tmp_path / "GENE1.json").read_text(encoding="utf-8"))
+    assert cached["retrieved_on"]
+    assert cached["response_tsv"] == response_tsv
+
+
+def test_retrieve_uniprot_family_uses_cache(tmp_path, monkeypatch):
+    tsv = (
+        "Entry\tGene Names (primary)\tGene Names\tOrganism (ID)\tOrganism\tLength\tSequence\n"
+        "P001\tGENE1\tGENE1\t9606\tHomo sapiens\t4\tMSTP\n"
+    )
+    (tmp_path / "GENE1.json").write_text(
+        json.dumps({"retrieved_on": "2026-12-09", "response_tsv": tsv}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        assignment1.requests,
+        "get",
+        lambda *args, **kwargs: pytest.fail("cached UniProt response should be used"),
+    )
+
+    assert assignment1.retrieve_uniprot_family("GENE1", cache_dir=tmp_path) == {
+        "human": "MSTP"
+    }
+
+
+def test_retrieve_ppi_network_rejects_invalid_protein_lists():
+    with pytest.raises(TypeError, match="sequence of gene names"):
+        assignment1.retrieve_ppi_network("PCNA")
+    with pytest.raises(ValueError, match="at least one"):
+        assignment1.retrieve_ppi_network([])
+
+
+def test_retrieve_ppi_network_filters_scores_and_caches(tmp_path, monkeypatch):
+    rows = [
+        {"preferredName_A": "PCNA", "preferredName_B": "GENE1", "score": 0.9},
+        {"preferredName_A": "PCNA", "preferredName_B": "GENE2", "score": 0.69},
+    ]
+    monkeypatch.setattr(assignment1, "_wait_between_string_requests", lambda: None)
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return rows
+
+    def fake_post(url, data, timeout):
+        assert url == assignment1.STRING_NETWORK_API_URL
+        assert data["required_score"] == 700
+        assert data["species"] == 9606
+        return FakeResponse()
+
+    monkeypatch.setattr(assignment1.requests, "post", fake_post)
+    result = assignment1.retrieve_ppi_network(["PCNA", "GENE1"], cache_dir=tmp_path)
+
+    assert result["preferredName_B"].tolist() == ["GENE1"]
+    cache_files = list(tmp_path.glob("string_network_*.json"))
+    assert len(cache_files) == 1
+    assert json.loads(cache_files[0].read_text(encoding="utf-8"))["response"] == rows
+
+
+def test_prepare_assignment1_data_rejects_blank_seed():
+    with pytest.raises(ValueError, match="seed must be"):
+        assignment1.prepare_assignment1_data(seed=" ")
+
+
+def test_prepare_assignment1_data_writes_app_files(tmp_path, monkeypatch):
+    partners = pd.DataFrame(
+        {
+            "preferredName_A": ["PCNA"] * 20,
+            "preferredName_B": [f"GENE{i}" for i in range(1, 21)],
+            "score": [0.95 - i / 1000 for i in range(20)],
+        }
+    )
+    monkeypatch.setattr(assignment1, "retrieve_ppi_string", lambda *a, **k: partners)
+    monkeypatch.setattr(
+        assignment1,
+        "retrieve_uniprot_family",
+        lambda gene, **kwargs: {"human": "AA", "mouse": "AA", "rat": "AA"},
+    )
+    network_rows = pd.DataFrame(
+        {
+            "preferredName_A": ["PCNA", "PCNA"],
+            "preferredName_B": ["GENE1", "GENE2"],
+            "score": [0.95, 0.9],
+        }
+    )
+    monkeypatch.setattr(assignment1, "retrieve_ppi_network", lambda *a, **k: network_rows)
+
+    metadata = assignment1.prepare_assignment1_data(data_dir=tmp_path)
+
+    assert len(metadata["proteins"]) == 21
+    assert metadata["proteins"][0] == "PCNA"
+    assert len(pd.read_csv(tmp_path / "PCNA_interactions.csv")) == 2
+    saved_families = json.loads((tmp_path / "PCNA_families.json").read_text(encoding="utf-8"))
+    assert len(saved_families) == 21
+    assert json.loads((tmp_path / "PCNA_metadata.json").read_text(encoding="utf-8"))["seed"] == "PCNA"
+
+
+def test_load_or_compute_family_results_rejects_invalid_input(tmp_path):
+    with pytest.raises(TypeError, match="families must map"):
+        assignment1.load_or_compute_family_results([], tmp_path / "alignment.json")
+
+
+def test_load_or_compute_family_results_saves_and_reuses_cache(tmp_path, monkeypatch):
+    families = {"PCNA": {"human": "AA", "mouse": "AA"}}
+    cache_path = tmp_path / "alignment.json"
+    result = assignment1.load_or_compute_family_results(families, cache_path)
+    assert result["PCNA"]["sum_of_pairs_score"] == 4
+    assert cache_path.is_file()
+
+    monkeypatch.setattr(
+        assignment1,
+        "analyze_families",
+        lambda *_: pytest.fail("unchanged family data should use saved alignments"),
+    )
+    reused = assignment1.load_or_compute_family_results(families, cache_path)
+    assert reused == result
+
+

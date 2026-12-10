@@ -2,6 +2,7 @@
 import streamlit as st
 import lab1
 import lab2
+import assignment1
 
 
 # ==========================================
@@ -57,6 +58,14 @@ if st.sidebar.button(
     use_container_width=True
 ):
     st.session_state.current_page = "Lab 2"
+
+
+# Assignment 1 button
+if st.sidebar.button(
+    "Assignment 1: Conservation & Connectivity",
+    use_container_width=True
+):
+    st.session_state.current_page = "Assignment 1"
     
 
 
@@ -71,6 +80,10 @@ if st.session_state.current_page == "Lab 1":
 elif st.session_state.current_page == "Lab 2":
 
     lab2.show()
+
+elif st.session_state.current_page == "Assignment 1":
+
+    assignment1.show()
 
 # ==========================================
 # PERSISTENT INPUT STORAGE

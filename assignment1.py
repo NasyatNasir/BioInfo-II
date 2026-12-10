@@ -3,20 +3,41 @@
 from __future__ import annotations
 
 import json
+import csv
+import hashlib
+import io
 import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import date
 from pathlib import Path
 
+import matplotlib.pyplot as plt
+import streamlit as st
 import pandas as pd
 import requests
 import networkx as nx
 
 
 STRING_API_URL = "https://string-db.org/api/json/interaction_partners"
+STRING_NETWORK_API_URL = "https://string-db.org/api/json/network"
 STRING_CALLER_IDENTITY = "SECB3103_Assignment_1"
 STRING_CACHE_DIR = Path(__file__).parent / "data" / "string"
+UNIPROT_SEARCH_URL = "https://rest.uniprot.org/uniprotkb/search"
+UNIPROT_FIELDS = "accession,gene_primary,gene_names,organism_id,organism_name,length,sequence"
+SPECIES = {
+    9606: "human",
+    10090: "mouse",
+    10116: "rat",
+    9913: "bovine",
+    9031: "chicken",
+    8355: "african_clawed_frog",
+    7955: "zebrafish",
+    7227: "fruit_fly",
+}
+ASSIGNMENT_DATA_DIR = Path(__file__).parent / "data" / "assignment1"
+ASSIGNMENT_SEED = "PCNA"
 
 # The assignment asks for at least one second between STRING API requests.
 _last_string_request_time = 0.0
@@ -32,7 +53,7 @@ def _wait_between_string_requests() -> None:
     _last_string_request_time = time.monotonic()
 
 
-def retrieve_ppi_string(target_protein: str) -> pd.DataFrame:
+def retrieve_ppi_string(target_protein: str, refresh: bool = False) -> pd.DataFrame:
     """Return human STRING interaction partners, ranked by combined score.
 
     The raw API response and its retrieval date are cached under ``data/string``.
@@ -58,7 +79,7 @@ def retrieve_ppi_string(target_protein: str) -> pd.DataFrame:
         raise ValueError("target_protein must not be empty")
 
     cache_path = STRING_CACHE_DIR / f"{protein}_interaction_partners.json"
-    if cache_path.exists():
+    if cache_path.exists() and not refresh:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
         rows = cached["response"]
     else:
@@ -118,6 +139,228 @@ def retrieve_ppi_string(target_protein: str) -> pd.DataFrame:
     return dataframe.sort_values(
         "score", ascending=False, kind="stable"
     ).reset_index(drop=True)
+
+
+def retrieve_uniprot_family(
+    gene_name: str,
+    cache_dir: str | Path | None = None,
+    refresh: bool = False,
+) -> dict[str, str]:
+    """Retrieve reviewed UniProt sequences for one exact gene across species.
+
+    Results are cached with their retrieval date. One reviewed entry is kept
+    per species, preferring an entry whose primary gene name exactly matches
+    the query. Human entries longer than 1,000 residues are excluded.
+    """
+    gene = gene_name.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]+", gene):
+        raise ValueError("gene_name must be a non-empty gene symbol")
+
+    cache_root = Path(cache_dir) if cache_dir is not None else ASSIGNMENT_DATA_DIR / "raw" / "uniprot"
+    cache_path = cache_root / f"{gene}.json"
+    if cache_path.is_file() and not refresh:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        response_text = payload["response_tsv"]
+    else:
+        species_query = " OR ".join(
+            f"organism_id:{taxon_id}" for taxon_id in SPECIES
+        )
+        query = (
+            f"reviewed:true AND gene_exact:{gene} "
+            f"AND ({species_query})"
+        )
+        params = {
+            "query": query,
+            "fields": UNIPROT_FIELDS,
+            "format": "tsv",
+            "size": 500,
+        }
+        response = requests.get(UNIPROT_SEARCH_URL, params=params, timeout=60)
+        response.raise_for_status()
+        response_text = response.text
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "retrieved_on": date.today().isoformat(),
+                    "gene_name": gene,
+                    "parameters": params,
+                    "response_tsv": response_text,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    table = list(csv.reader(io.StringIO(response_text), delimiter="\t"))
+    if len(table) < 2:
+        return {}
+
+    best_by_species: dict[str, tuple[tuple[int, int, str], str]] = {}
+    for row in table[1:]:
+        if len(row) < 7:
+            continue
+        accession, primary_gene, gene_names, organism_id, _organism, length, sequence = row[:7]
+        try:
+            taxon_id = int(organism_id)
+            residue_count = int(length)
+        except ValueError:
+            continue
+        species_name = SPECIES.get(taxon_id)
+        if species_name is None or not sequence:
+            continue
+
+        # The assignment asks for the same gene name. Match UniProt's primary
+        # gene field, not a secondary synonym that can name an unrelated gene.
+        if primary_gene.upper() != gene:
+            continue
+        if species_name == "human" and residue_count > 1000:
+            continue
+
+        # Make selection deterministic if UniProt returns multiple entries.
+        rank = (0 if primary_gene.upper() == gene else 1, -residue_count, accession)
+        current = best_by_species.get(species_name)
+        if current is None or rank < current[0]:
+            best_by_species[species_name] = (rank, sequence)
+
+    return {species: value[1] for species, value in best_by_species.items()}
+
+
+def retrieve_ppi_network(
+    proteins: Sequence[str],
+    cache_dir: str | Path | None = None,
+    refresh: bool = False,
+) -> pd.DataFrame:
+    """Retrieve STRING interactions within a protein set at score >= 0.7."""
+    if isinstance(proteins, (str, bytes)) or not isinstance(proteins, Sequence):
+        raise TypeError("proteins must be a sequence of gene names")
+    names = [str(protein).strip().upper() for protein in proteins]
+    if not names or any(not name for name in names):
+        raise ValueError("proteins must contain at least one non-empty gene name")
+
+    cache_root = Path(cache_dir) if cache_dir is not None else ASSIGNMENT_DATA_DIR / "raw"
+    cache_id = hashlib.sha1("\0".join(names).encode("utf-8")).hexdigest()[:12]
+    cache_path = cache_root / f"string_network_{cache_id}.json"
+    if cache_path.is_file() and not refresh:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        rows = payload["response"]
+    else:
+        params = {
+            "identifiers": "\r".join(names),
+            "species": 9606,
+            "required_score": 700,
+            "caller_identity": STRING_CALLER_IDENTITY,
+        }
+        _wait_between_string_requests()
+        response = requests.post(STRING_NETWORK_API_URL, data=params, timeout=60)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("STRING network response was not a list")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {
+                    "retrieved_on": date.today().isoformat(),
+                    "proteins": names,
+                    "parameters": params,
+                    "response": rows,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["stringId_A", "stringId_B", "preferredName_A", "preferredName_B", "score"]
+        )
+    dataframe = pd.DataFrame(rows)
+    required = {"preferredName_A", "preferredName_B", "score"}
+    if required.difference(dataframe.columns):
+        raise ValueError("STRING network response is missing interaction columns")
+    dataframe["score"] = pd.to_numeric(dataframe["score"], errors="coerce")
+    dataframe = dataframe.dropna(subset=["score"])
+    return dataframe.loc[dataframe["score"] >= 0.7].reset_index(drop=True)
+
+
+def prepare_assignment1_data(
+    seed: str = ASSIGNMENT_SEED,
+    data_dir: str | Path = ASSIGNMENT_DATA_DIR,
+    refresh: bool = False,
+) -> dict[str, object]:
+    """Run Task 1 and save the curated files consumed by the app page."""
+    seed_gene = seed.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9_-]+", seed_gene):
+        raise ValueError("seed must be a non-empty gene symbol")
+
+    directory = Path(data_dir)
+    raw_directory = directory / "raw"
+    raw_directory.mkdir(parents=True, exist_ok=True)
+    partner_table = retrieve_ppi_string(seed_gene, refresh=refresh)
+
+    seed_family = retrieve_uniprot_family(
+        seed_gene, cache_dir=raw_directory / "uniprot", refresh=refresh
+    )
+    if len(seed_family) < 3 or "human" not in seed_family:
+        raise ValueError(
+            f"Seed {seed_gene} does not have reviewed sequences in at least three "
+            "required species, including a human sequence of at most 1,000 residues"
+        )
+
+    selected_genes = [seed_gene]
+    families: dict[str, dict[str, str]] = {seed_gene: seed_family}
+    seen = {seed_gene}
+    for row in partner_table.itertuples(index=False):
+        name_a = str(getattr(row, "preferredName_A", "")).strip().upper()
+        name_b = str(getattr(row, "preferredName_B", "")).strip().upper()
+        if name_a == seed_gene:
+            partner = name_b
+        elif name_b == seed_gene:
+            partner = name_a
+        else:
+            # The interaction_partners endpoint reports the query as protein A.
+            partner = name_b
+        if not partner or partner in seen:
+            continue
+        seen.add(partner)
+
+        family = retrieve_uniprot_family(
+            partner, cache_dir=raw_directory / "uniprot", refresh=refresh
+        )
+        if len(family) >= 3 and "human" in family:
+            selected_genes.append(partner)
+            families[partner] = family
+            if len(selected_genes) == 21:
+                break
+
+    if len(selected_genes) < 21:
+        raise ValueError(
+            f"Only {len(selected_genes) - 1} qualifying partners were found for "
+            f"{seed_gene}; 20 are required. Check the retrieved data and try again."
+        )
+
+    interactions = retrieve_ppi_network(
+        selected_genes, cache_dir=raw_directory, refresh=refresh
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    interactions.to_csv(directory / f"{seed_gene}_interactions.csv", index=False)
+    (directory / f"{seed_gene}_families.json").write_text(
+        json.dumps(families, indent=2), encoding="utf-8"
+    )
+    metadata = {
+        "retrieved_on": date.today().isoformat(),
+        "seed": seed_gene,
+        "proteins": selected_genes,
+        "species": list(SPECIES.values()),
+        "string_score_cutoff": 0.7,
+        "uniprot_reviewed_only": True,
+        "interaction_count": len(interactions),
+    }
+    (directory / f"{seed_gene}_metadata.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
+    return metadata
 
 
 # Alignment scores follow the assignment's lecture exercise.
@@ -446,6 +689,41 @@ def analyze_families(
     return results
 
 
+def load_or_compute_family_results(
+    families: Mapping[str, Mapping[str, str] | Sequence[str]],
+    cache_path: str | Path,
+) -> dict[str, dict[str, object]]:
+    """Reuse saved alignments when the input families have not changed."""
+    if not isinstance(families, Mapping):
+        raise TypeError("families must map protein names to sequence families")
+    path = Path(cache_path)
+    canonical_input = json.dumps(families, sort_keys=True, separators=(",", ":"))
+    family_hash = hashlib.sha256(canonical_input.encode("utf-8")).hexdigest()
+
+    if path.is_file():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if cached.get("family_hash") == family_hash:
+                return cached["results"]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass
+
+    results = analyze_families(families)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "computed_on": date.today().isoformat(),
+                "family_hash": family_hash,
+                "results": results,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return results
+
+
 def generate_network(dataframe: pd.DataFrame) -> nx.Graph:
     """Build an undirected protein interaction graph from STRING rows.
 
@@ -529,5 +807,265 @@ def get_centralities(network_graph: nx.Graph) -> pd.DataFrame:
     )
     result.index.name = "protein"
     return result[columns]
+
+
+def load_assignment_data(
+    data_dir: str | Path = ASSIGNMENT_DATA_DIR,
+) -> tuple[pd.DataFrame, dict[str, dict[str, str] | list[str]]]:
+    """Load the curated Task 1 interaction table and sequence families.
+
+    Expected files are ``PCNA_interactions.csv`` and ``PCNA_families.json``.
+    The CSV needs STRING columns ``preferredName_A``, ``preferredName_B``, and
+    ``score``. The JSON maps each protein to a mapping of species names to
+    sequences, or a list of sequences.
+    """
+    directory = Path(data_dir)
+    interactions_path = directory / f"{ASSIGNMENT_SEED}_interactions.csv"
+    families_path = directory / f"{ASSIGNMENT_SEED}_families.json"
+    missing = [path.name for path in (interactions_path, families_path) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing curated PCNA data file(s) in {directory}: " + ", ".join(missing)
+        )
+
+    interactions = pd.read_csv(interactions_path)
+    required_columns = {"preferredName_A", "preferredName_B", "score"}
+    missing_columns = required_columns.difference(interactions.columns)
+    if missing_columns:
+        raise ValueError(
+            "interaction CSV is missing required columns: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    families = json.loads(families_path.read_text(encoding="utf-8"))
+    if not isinstance(families, dict):
+        raise ValueError("families JSON must be an object mapping proteins to sequences")
+    for protein, sequences in families.items():
+        if not isinstance(protein, str) or not protein.strip():
+            raise ValueError("family protein names must be non-empty strings")
+        if not isinstance(sequences, (dict, list)):
+            raise ValueError(f"family {protein!r} must contain a mapping or list of sequences")
+    return interactions, families
+
+
+def _get_or_calculate_family_results(
+    families: dict[str, dict[str, str] | list[str]],
+) -> dict[str, dict[str, object]]:
+    """Calculate family alignments once per Streamlit session."""
+    cache_key = "assignment1_family_results"
+    if cache_key not in st.session_state:
+        with st.spinner("Building alignments and calculating conservation scores..."):
+            st.session_state[cache_key] = load_or_compute_family_results(
+                families,
+                ASSIGNMENT_DATA_DIR / f"{ASSIGNMENT_SEED}_alignment_results.json",
+            )
+    return st.session_state[cache_key]
+
+
+def show() -> None:
+    """Render the Assignment 1 conservation and connectivity page."""
+    st.header("Assignment 1: Conservation & Connectivity")
+    st.caption("Seed protein: PCNA | STRING human interaction network")
+    st.write(
+        "Explore whether proteins with more interaction partners are also more "
+        "conserved across species."
+    )
+    st.divider()
+
+    if st.button(
+        "Run Task 1: Retrieve and prepare PCNA data",
+        type="primary",
+        use_container_width=True,
+        key="assignment1_prepare_data",
+    ):
+        try:
+            with st.spinner(
+                "Retrieving STRING partners, checking UniProt families, and saving data..."
+            ):
+                prepare_assignment1_data()
+        except (requests.RequestException, ValueError, OSError) as error:
+            st.error(f"Task 1 data preparation failed: {error}")
+            return
+        st.session_state.pop("assignment1_family_results", None)
+        st.success("Task 1 data saved. Loading the Assignment 1 analysis...")
+        st.rerun()
+
+    try:
+        interactions, families = load_assignment_data()
+        graph = generate_network(interactions)
+        graph.add_nodes_from(families)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as error:
+        st.info(
+            "The PCNA dataset has not been prepared yet. Click the Task 1 button "
+            "above to retrieve the STRING and UniProt data and create the required files."
+        )
+        st.code(
+            "data/assignment1/PCNA_interactions.csv\n"
+            "data/assignment1/PCNA_families.json",
+            language=None,
+        )
+        st.caption(str(error))
+        return
+
+    centralities = get_centralities(graph)
+    with st.container(border=True):
+        st.markdown("**PPI network summary**")
+        metric1, metric2, metric3 = st.columns(3)
+        metric1.metric("Seed protein", ASSIGNMENT_SEED)
+        metric2.metric("Nodes", graph.number_of_nodes())
+        metric3.metric("Edges", graph.number_of_edges())
+
+    left, right = st.columns([1.15, 1])
+    with left:
+        with st.container(border=True):
+            st.subheader("Protein interaction network")
+            figure, axis = plt.subplots(figsize=(7, 5))
+            positions = nx.spring_layout(graph, seed=42, weight="weight")
+            edge_scores = [graph[u][v].get("weight", 0.7) for u, v in graph.edges]
+            nx.draw_networkx_nodes(
+                graph, positions, node_size=800, node_color="#d8ecf3", ax=axis
+            )
+            nx.draw_networkx_edges(
+                graph,
+                positions,
+                width=[1.0 + 2.5 * score for score in edge_scores],
+                edge_color="#7795a1",
+                ax=axis,
+            )
+            nx.draw_networkx_labels(
+                graph, positions, font_size=8, font_weight="bold", ax=axis
+            )
+            axis.set_axis_off()
+            st.pyplot(figure, use_container_width=True)
+            plt.close(figure)
+            st.markdown("**Interaction table**")
+            st.dataframe(
+                interactions.sort_values("score", ascending=False, kind="stable"),
+                use_container_width=True,
+                hide_index=True,
+                height=350,
+            )
+
+    with right:
+        with st.container(border=True):
+            st.subheader("Centrality measures")
+            st.caption(
+                "Degree, betweenness, closeness, eigenvector centrality, and PageRank."
+            )
+            st.dataframe(
+                centralities.sort_values("degree", ascending=False).round(4),
+                use_container_width=True,
+                # The graph sits above the interaction table in the left box;
+                # give this table enough height to reach their combined bottom.
+                height=850,
+            )
+
+    st.subheader("Conservation")
+    family_results = _get_or_calculate_family_results(families)
+    protein_names = list(family_results)
+    default_index = protein_names.index(ASSIGNMENT_SEED) if ASSIGNMENT_SEED in protein_names else 0
+    selected_protein = st.selectbox(
+        "Choose a protein family",
+        protein_names,
+        index=default_index,
+        key="assignment1_selected_protein",
+    )
+    selected_result = family_results[selected_protein]
+    alignment = selected_result["alignment"]
+    aligned_rows = _alignment_rows(alignment)
+    aligned_names = list(alignment)
+
+    with st.container(border=True):
+        st.metric("Family conservation score", f'{selected_result["conservation_score"]:.4f}')
+        st.markdown("**Multiple sequence alignment**")
+        st.dataframe(
+            pd.DataFrame({"Species / sequence": aligned_names, "Alignment": aligned_rows}),
+            use_container_width=True,
+            hide_index=True,
+        )
+        column_rows = []
+        for position in range(len(aligned_rows[0])):
+            column = "".join(row[position] for row in aligned_rows)
+            gap_fraction = column.count("-") / len(column)
+            entropy = column_entropy(column)
+            column_rows.append(
+                {
+                    "Alignment position": position + 1,
+                    "Residues": column,
+                    "Gap fraction": gap_fraction,
+                    "Entropy (bits)": entropy,
+                    "Conservation": math.log2(20) - entropy if gap_fraction <= 0.5 else None,
+                }
+            )
+        st.markdown("**Per-column conservation**")
+        st.dataframe(
+            pd.DataFrame(column_rows), use_container_width=True, hide_index=True
+        )
+
+    st.subheader("Analysis and interpretation")
+    combined = centralities.join(
+        pd.Series(
+            {
+                protein: result["conservation_score"]
+                for protein, result in family_results.items()
+            },
+            name="conservation",
+        ),
+        how="inner",
+    ).dropna(subset=["conservation"])
+    centrality_names = ["degree", "betweenness", "closeness", "eigenvector", "pagerank"]
+    if combined.empty:
+        st.warning("There are no proteins shared by the interaction and sequence data.")
+        return
+
+    selected_measure = st.selectbox(
+        "Centrality measure for the scatter plot",
+        centrality_names,
+        format_func=lambda name: name.replace("_", " ").title(),
+        key="assignment1_selected_centrality",
+    )
+    correlations = combined[centrality_names + ["conservation"]].corr(method="spearman")
+    selected_rho = correlations.loc[selected_measure, "conservation"]
+
+    with st.container(border=True):
+        figure, axis = plt.subplots(figsize=(8, 4.5))
+        axis.scatter(combined[selected_measure], combined["conservation"], color="#24758a")
+        for protein, row in combined.iterrows():
+            axis.annotate(protein, (row[selected_measure], row["conservation"]), fontsize=7)
+        axis.set_xlabel(selected_measure.replace("_", " ").title())
+        axis.set_ylabel("Conservation score")
+        axis.set_title("Conservation vs. centrality")
+        axis.grid(alpha=0.2)
+        st.pyplot(figure, use_container_width=True)
+        plt.close(figure)
+
+        st.markdown("**Spearman correlations with conservation**")
+        correlation_table = correlations.loc[centrality_names, ["conservation"]].rename(
+            columns={"conservation": "Spearman rho"}
+        )
+        st.dataframe(correlation_table.round(4), use_container_width=True)
+
+        direction = "positive" if selected_rho > 0 else "negative" if selected_rho < 0 else "no"
+        strength = "strong" if abs(selected_rho) >= 0.5 else "weak"
+        interpretation = (
+            f"Among the {len(combined)} proteins in this dataset, conservation and "
+            f"{selected_measure.replace('_', ' ')} show a {strength} {direction} "
+            f"monotonic association (Spearman ρ = {selected_rho:.3f}). This describes "
+            "this selected protein set and does not establish that connectivity causes "
+            "conservation. The pattern may not generalize because STRING functional "
+            "links can reflect indirect or literature-based evidence, and evolutionary "
+            "rates vary with protein function, domain composition, and the species sampled."
+        )
+        st.markdown("**Interpretation**")
+        st.write(interpretation)
+
+
+if __name__ == "__main__":
+    st.set_page_config(
+        page_title="Assignment 1: Conservation & Connectivity",
+        page_icon="🧬",
+        layout="wide",
+    )
+    show()
 
 
